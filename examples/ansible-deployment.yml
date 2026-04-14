@@ -1,0 +1,117 @@
+name: Ansible Deployment
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ansible/**"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      playbook:
+        description: "Playbook to run"
+        required: true
+        type: string
+        default: "site.yml"
+      limit:
+        description: "Limit to specific hosts (optional)"
+        required: false
+        type: string
+      dry_run:
+        description: "Run in check mode (dry run)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  ANSIBLE_FORCE_COLOR: "true"
+  ANSIBLE_HOST_KEY_CHECKING: "false"
+
+jobs:
+  lint:
+    name: Lint Playbooks
+    uses: ./.github/workflows/ansible-lint.yml
+    with:
+      ansible_directory: "./ansible"
+
+  deploy:
+    name: Deploy with Ansible
+    runs-on: ubuntu-latest
+    needs: lint
+    environment: ${{ inputs.environment || 'staging' }}
+    concurrency:
+      group: ansible-deploy-${{ inputs.environment || 'staging' }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup DevOps Tools
+        uses: ./actions/setup-tools
+        with:
+          install_ansible: "true"
+
+      - name: Configure SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{ secrets.ANSIBLE_HOST }} >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Install Ansible collections
+        working-directory: ./ansible
+        run: |
+          if [ -f requirements.yml ]; then
+            ansible-galaxy install -r requirements.yml --force
+          fi
+
+      - name: Run Ansible playbook
+        working-directory: ./ansible
+        env:
+          ANSIBLE_VAULT_PASSWORD: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}
+        run: |
+          echo "$ANSIBLE_VAULT_PASSWORD" > .vault_pass
+          chmod 600 .vault_pass
+
+          EXTRA_ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            EXTRA_ARGS="--check --diff"
+          fi
+          if [ -n "${{ inputs.limit }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --limit ${{ inputs.limit }}"
+          fi
+
+          ansible-playbook \
+            -i inventory/${{ inputs.environment || 'staging' }}/hosts.yml \
+            ${{ inputs.playbook || 'site.yml' }} \
+            --vault-password-file .vault_pass \
+            $EXTRA_ARGS \
+            -v
+
+      - name: Cleanup secrets
+        if: always()
+        run: |
+          rm -f ./ansible/.vault_pass
+          rm -f ~/.ssh/id_rsa
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          echo "## Ansible Deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Parameter | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-----------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Environment | ${{ inputs.environment || 'staging' }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Playbook | ${{ inputs.playbook || 'site.yml' }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Dry Run | ${{ inputs.dry_run || 'false' }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Limit | ${{ inputs.limit || 'all hosts' }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"

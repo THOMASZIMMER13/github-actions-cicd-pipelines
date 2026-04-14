@@ -1,0 +1,186 @@
+name: Security Scan
+
+on:
+  workflow_call:
+    inputs:
+      scan_type:
+        description: "Type of scan: all, trivy, tfsec, ansible"
+        required: false
+        type: string
+        default: "all"
+      trivy_image:
+        description: "Docker image to scan with Trivy"
+        required: false
+        type: string
+      terraform_directory:
+        description: "Path to Terraform files for tfsec"
+        required: false
+        type: string
+        default: "."
+      ansible_directory:
+        description: "Path to Ansible files"
+        required: false
+        type: string
+        default: "."
+      severity:
+        description: "Minimum severity to report (UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL)"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  trivy-container-scan:
+    name: Trivy Container Scan
+    runs-on: ubuntu-latest
+    if: >-
+      inputs.scan_type == 'all' || inputs.scan_type == 'trivy' ||
+      inputs.scan_type == ''
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner (filesystem)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-fs-results.sarif"
+          severity: ${{ inputs.severity || 'HIGH,CRITICAL' }}
+
+      - name: Upload Trivy filesystem scan results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-fs-results.sarif"
+          category: "trivy-filesystem"
+
+      - name: Run Trivy image scan
+        if: inputs.trivy_image != ''
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ inputs.trivy_image }}
+          format: "sarif"
+          output: "trivy-image-results.sarif"
+          severity: ${{ inputs.severity || 'HIGH,CRITICAL' }}
+
+      - name: Upload Trivy image scan results to GitHub Security
+        if: inputs.trivy_image != '' && always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: "trivy-image-results.sarif"
+          category: "trivy-image"
+
+      - name: Trivy scan summary
+        if: always()
+        run: |
+          echo "## Trivy Security Scan" >> "$GITHUB_STEP_SUMMARY"
+          echo "Scan completed. Check the Security tab for detailed results." >> "$GITHUB_STEP_SUMMARY"
+
+  tfsec-scan:
+    name: tfsec Terraform Scan
+    runs-on: ubuntu-latest
+    if: >-
+      inputs.scan_type == 'all' || inputs.scan_type == 'tfsec' ||
+      inputs.scan_type == ''
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run tfsec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: ${{ inputs.terraform_directory || '.' }}
+          format: sarif
+          sarif_file: tfsec-results.sarif
+          soft_fail: true
+
+      - name: Upload tfsec results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: tfsec-results.sarif
+          category: "tfsec"
+
+      - name: tfsec scan summary
+        if: always()
+        run: |
+          echo "## tfsec Terraform Security Scan" >> "$GITHUB_STEP_SUMMARY"
+          echo "Scan completed. Check the Security tab for detailed results." >> "$GITHUB_STEP_SUMMARY"
+
+  ansible-security-lint:
+    name: Ansible Security Lint
+    runs-on: ubuntu-latest
+    if: >-
+      inputs.scan_type == 'all' || inputs.scan_type == 'ansible' ||
+      inputs.scan_type == ''
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-security-${{ hashFiles('**/requirements*.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-security-
+
+      - name: Install ansible-lint
+        run: pip install ansible-core ansible-lint
+
+      - name: Run ansible-lint with security profile
+        working-directory: ${{ inputs.ansible_directory || '.' }}
+        run: |
+          ansible-lint --profile=safety --force-color || true
+
+      - name: Check for hardcoded secrets
+        working-directory: ${{ inputs.ansible_directory || '.' }}
+        run: |
+          echo "## Ansible Security Check" >> "$GITHUB_STEP_SUMMARY"
+          echo "Checking for potential hardcoded secrets..." >> "$GITHUB_STEP_SUMMARY"
+
+          # Check for common secret patterns in YAML files
+          FINDINGS=$(grep -rn --include="*.yml" --include="*.yaml" \
+            -E '(password|secret|api_key|token)\s*:\s*["\x27]?[^\s{$]' . || true)
+
+          if [ -n "$FINDINGS" ]; then
+            echo "### Potential hardcoded secrets found:" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "$FINDINGS" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Potential hardcoded secrets detected. Review the step summary."
+          else
+            echo "No hardcoded secrets detected." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  security-summary:
+    name: Security Summary
+    runs-on: ubuntu-latest
+    needs: [trivy-container-scan, tfsec-scan, ansible-security-lint]
+    if: always()
+    steps:
+      - name: Generate summary
+        run: |
+          echo "## Security Scan Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Scanner | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---------|--------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Trivy | ${{ needs.trivy-container-scan.result }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| tfsec | ${{ needs.tfsec-scan.result }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Ansible Lint (Security) | ${{ needs.ansible-security-lint.result }} |" >> "$GITHUB_STEP_SUMMARY"

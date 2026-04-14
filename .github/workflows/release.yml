@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      release_branches:
+        description: "Branches to release from (JSON array)"
+        required: false
+        type: string
+        default: '["main"]'
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  release:
+    name: Semantic Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install semantic-release and plugins
+        run: |
+          npm install -g \
+            semantic-release \
+            @semantic-release/changelog \
+            @semantic-release/git \
+            conventional-changelog-conventionalcommits
+
+      - name: Create semantic-release config
+        run: |
+          cat > .releaserc.json << 'RELEASERC'
+          {
+            "branches": ${{ inputs.release_branches || '["main"]' }},
+            "plugins": [
+              ["@semantic-release/commit-analyzer", {
+                "preset": "conventionalcommits",
+                "releaseRules": [
+                  {"type": "feat", "release": "minor"},
+                  {"type": "fix", "release": "patch"},
+                  {"type": "perf", "release": "patch"},
+                  {"type": "revert", "release": "patch"},
+                  {"type": "docs", "release": false},
+                  {"type": "style", "release": false},
+                  {"type": "refactor", "release": "patch"},
+                  {"type": "test", "release": false},
+                  {"type": "build", "release": false},
+                  {"type": "ci", "release": false},
+                  {"type": "chore", "release": false}
+                ]
+              }],
+              ["@semantic-release/release-notes-generator", {
+                "preset": "conventionalcommits",
+                "presetConfig": {
+                  "types": [
+                    {"type": "feat", "section": "Features"},
+                    {"type": "fix", "section": "Bug Fixes"},
+                    {"type": "perf", "section": "Performance Improvements"},
+                    {"type": "revert", "section": "Reverts"},
+                    {"type": "refactor", "section": "Code Refactoring"},
+                    {"type": "docs", "section": "Documentation", "hidden": true},
+                    {"type": "style", "section": "Styles", "hidden": true},
+                    {"type": "test", "section": "Tests", "hidden": true},
+                    {"type": "build", "section": "Build System", "hidden": true},
+                    {"type": "ci", "section": "CI/CD", "hidden": true},
+                    {"type": "chore", "section": "Miscellaneous", "hidden": true}
+                  ]
+                }
+              }],
+              ["@semantic-release/changelog", {
+                "changelogFile": "CHANGELOG.md"
+              }],
+              ["@semantic-release/github"],
+              ["@semantic-release/git", {
+                "assets": ["CHANGELOG.md"],
+                "message": "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
+              }]
+            ]
+          }
+          RELEASERC
+
+      - name: Run semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx semantic-release
+
+      - name: Release summary
+        if: always()
+        run: |
+          echo "## Release" >> "$GITHUB_STEP_SUMMARY"
+          echo "Semantic release process completed." >> "$GITHUB_STEP_SUMMARY"
+          echo "Check the [Releases page](/${{ github.repository }}/releases) for details." >> "$GITHUB_STEP_SUMMARY"
